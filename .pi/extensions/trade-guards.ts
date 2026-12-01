@@ -37,6 +37,9 @@ const MONITOR_TRIGGER = /monitor_segment|ws_segment|futu_ws_segment|snapshot|hot
 // jms_guard pretool 拦「盘中拉取 JMS 订阅」（2026-10-30 用户立：盘中只用本地 IP 池，
 // 订阅只在「收到盯盘指令」与「收盘前写总结」两个窗口刷新）。
 const JMS_TRIGGER = /jms_pool\.py|ip_pool\.py/;
+// watch_commit_guard 只在共用盯盘 worktree 的 `git add -A/.` 上拦（多会话并行时归属混装）。
+// 只有命令里出现 add 的批量形态才 spawn，普通按路径 add / commit 不增加钩子开销。
+const COMMIT_SCOPE_TRIGGER = /\bgit\b[^;&|\n]*\badd\b[^;&|\n]*(?:-A\b|--all\b|-u\b|--update\b|\s\.(?:\s|$))/;
 // read 工具禁止直接读的凭证文件（覆盖 ~/.tigeropen）。
 // 路径写法兼容绝对 / 相对（`accounts.json` 裸文件名也算）与 Windows 反斜杠。
 const READ_DENY = [
@@ -100,6 +103,9 @@ export default function tradeGuards(pi: ExtensionAPI) {
 			}
 			if (JMS_TRIGGER.test(command)) {
 				jobs.push({ label: "jms_guard", result: runHook("jms_guard.py", ["pretool"], payload) });
+			}
+			if (COMMIT_SCOPE_TRIGGER.test(command)) {
+				jobs.push({ label: "watch_commit_guard", result: runHook("watch_commit_guard.py", ["pretool"], payload) });
 			}
 			if (jobs.length === 0) return;
 

@@ -98,7 +98,7 @@
 
 映射：
 
-- `tool_call`（`bash` / `background_run` 的 command）→ `secret_guard.py pretool` + `monitor_guard.py pretool` + `jms_guard.py pretool`（退出码 2 = pi 拦截、stderr 回给 AI）。
+- `tool_call`（`bash` / `background_run` 的 command）→ `secret_guard.py pretool` + `monitor_guard.py pretool` + `jms_guard.py pretool` + `watch_commit_guard.py pretool`（退出码 2 = pi 拦截、stderr 回给 AI；最后一个只在盯盘 worktree 有 ≥2 会话在场且命令是 `git add -A/.` 时拦）。
 - `tool_call`（`read` 工具）→ 扩展直接拦 accounts.json / `~/.tigeropen` 等凭证文件（pi 没有 settings 层 deny，不补就是防线缺口）。
 - `tool_result`（`edit` / `write`）→ `changelog_guard.py`（CHANGELOG / TODO 卫生提醒追加进工具结果）。
 - `tool_result`（`background_stop`）→ `monitor_guard.py taskstop`（密采样停盯提醒）。

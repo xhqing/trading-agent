@@ -1,5 +1,15 @@
 ## [未发布]
 
+### 变更（共用盯盘 worktree 禁 `git add -A`，2026-12-01 用户立）
+
+- **为什么改**：盯盘 worktree 按「市场 + 交易日」划分、同市场多会话共用一份目录，收尾提交时 `git add -A` 会把并行会话正在写的共享产物（signals / reviews / 另一个会话的 actions）一并抓进同一次提交——内容本身有 flock 与原子写兜底不会坏，但**归属混装**、提交信息与追溯全乱。用户 2026-12-01 追问「不因文件可能属于并行会话而停手，会不会有冲突」，结论是提交不停手、但路径要窄，遂落到工具强制。
+- **改了什么**：
+  1. 新增 `hooks/watch_commit_guard.py`：盯盘 worktree（目录名含 `watch-<8位日期>`）里执行 `git add -A` / `--all` / `git add .` / `-u`，且 `state/monitor_sessions.txt` 登记 ≥2 个会话时拦截（exit 2），提示按路径 add；单会话、按路径 add、非盯盘目录一律放行。
+  2. `.pi/extensions/trade-guards.ts` 新增 `COMMIT_SCOPE_TRIGGER` 与 `watch_commit_guard` 桥接（只在命令出现批量 add 形态时 spawn）。
+  3. `AGENTS.md` hooks 映射表、`.pi/skills/trade/references/host-integration.md` 守卫清单同步补一条。
+- **验证**：四种场景实测——两会话 + `add -A` 拦（exit 2）、两会话 + 按路径 add 放行、单会话 + `add -A` 放行、非盯盘目录放行。
+- **回归风险**：低。仅在「盯盘 worktree + ≥2 会话登记 + 批量 add」三条同时成立时生效；按路径提交、`git commit`、普通开发 worktree 全部不受影响。守卫自身异常时 fail-open。
+
 ### 变更（2026-11-30 美股场次记录与待办登记）
 
 - **为什么改**：本场（ET 2026-11-30）3 笔真实交易全部靠人工核对券商成交回报才还原出正确数字——`stop_summary.py` 只读到 SPCX 一笔并拆成两条未配对腿、算出「0 笔 / +US$0.00」；根因是订单查询时间窗被按北京时区解释，把 ET 11:00 之后的整段美股后半场切掉。这个缺陷此前无记录，需落成待办；SPCX 手动平仓单未配对的形态则属 T214US 的复现，把证据并进原条目。

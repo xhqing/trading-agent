@@ -31,7 +31,8 @@
 3. **护栏由 `.pi/extensions/trade-guards.ts` 桥接**：把 pi 事件合成 hook payload、spawn 同一批
    Python 守卫——`secret_guard`（bash / background_run 读凭证拦截；另由扩展直接拦 pi `read` 工具
    读 accounts.json / `~/.tigeropen`）、`monitor_guard`（密采样跑法 / 连跑 / 空转 / 标的池互斥 /
-   回合结束断链提醒）、`changelog_guard`（CHANGELOG / TODO 卫生提醒）、`jms_guard`（盘中禁拉订阅）。
+   回合结束断链提醒）、`changelog_guard`（CHANGELOG / TODO 卫生提醒）、`jms_guard`（盘中禁拉订阅）、
+   `watch_commit_guard`（共用盯盘 worktree 多会话在场时禁 `git add -A/.`，防归属混装）。
    **改规则只改 `hooks/*.py`**，pi 端自动生效、不需要动扩展——刻意设计的单一源。
 4. **会话 ID 与死会话判定**：脚本按环境变量 `PI_SESSION_ID` 取值；认领表 `pool_claims.json`、
    互斥闸 `trade_intent.log`、复活注册 `monitor_sessions.txt`、实盘解锁 `live-unlock.<sid>.local` /
