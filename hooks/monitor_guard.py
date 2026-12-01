@@ -183,19 +183,64 @@ def analysis_beat_status(sid=""):
     **本会话有当日心跳 → 只认本会话**（本会话空转、别会话在分析，不能替他过关）；
     **本会话无文件 → 退回任意同日心跳**（兼容改造前的无会话后缀文件名，也兼容 guard 拿不到
     sid 的场景，避免只认本会话时反而误拦）。
+
+    ⚠️ 2026-12-01 修（盘中心跳看不见）：原实现只扫主工作区 `tmp/`，而盯盘作业在 worktree
+    里（`tmp/` 每场独立），AI 按提示写进 worktree 的心跳守卫读不到——2026-12-01 美股场
+    实录：心跳文件就在 worktree `tmp/` 里、守卫仍报「停更 62159 秒」并阻断段启动，AI
+    为过关只好去写主工作区 tmp/，又撞上 main-wip-guard 的 main 写保护，整场卡死。
+    现在与采样 log 同口径：扫描 `_log_dirs()`（主工作区 + 全部 worktree 的 tmp）。
     """
     import glob
     today = datetime.now().strftime("%Y%m%d")
     stag = session_tag(sid)
-    beats = (glob.glob(os.path.join(TMP_DIR, f"analysis_beat_{today}_*_{stag}.csv"))
-             if stag else [])
+    dirs = _log_dirs()
+    beats = []
+    if stag:
+        for d in dirs:
+            beats.extend(glob.glob(os.path.join(d, f"analysis_beat_{today}_*_{stag}.csv")))
     if not beats:
-        beats = glob.glob(os.path.join(TMP_DIR, f"analysis_beat_{today}_*.csv"))
+        for d in dirs:
+            beats.extend(glob.glob(os.path.join(d, f"analysis_beat_{today}_*.csv")))
     if not beats:
         return ("none", None)
     newest = max(os.path.getmtime(p) for p in beats)
     age = datetime.now().timestamp() - newest
     return ("fresh", age) if age < ANALYSIS_BEAT_STALE_SECONDS else ("stale", age)
+
+
+def session_tmp_dir(sid=""):
+    """本会话应当写运行痕迹（分析心跳等）的 tmp 目录（2026-12-01 立）。
+
+    为什么需要它：hook 由主工作区的 pi 扩展 spawn，`PROJECT_ROOT` 恒为主工作区；而盯盘
+    作业跑在 worktree 里（`worktree_start.py` 刻意让 `tmp/` 每场独立）。守卫若只会提示
+    相对路径 `tmp/...`，AI 就会往主工作区 tmp 写，撞 main-wip-guard 的 main 写保护
+    （2026-12-01 美股场实录：心跳写主仓库 tmp 被拦，整场无法启动采样）。
+
+    解析顺序：
+      ① 本会话在某个候选目录里已有今日心跳 → 用它（延续本场口径）；
+      ② 否则取今日采样 log / 心跳最新更新的目录（= 本场作业目录）；
+      ③ 都没有 → 主工作区 `tmp/`（追平旧行为）。
+    返回绝对路径；目录可能尚未创建，调用方自行 `mkdir -p`。
+    """
+    import glob
+    today = datetime.now().strftime("%Y%m%d")
+    dirs = _log_dirs()
+    stag = session_tag(sid)
+    if stag:
+        for d in dirs:
+            if glob.glob(os.path.join(d, f"analysis_beat_{today}_*_{stag}.csv")):
+                return d
+    best, best_mtime = None, -1.0
+    for d in dirs:
+        for pat in (f"analysis_beat_{today}_*.csv", f"monitor_log_*_{today}_*.csv"):
+            for p in glob.glob(os.path.join(d, pat)):
+                try:
+                    m = os.path.getmtime(p)
+                except OSError:
+                    continue
+                if m > best_mtime:
+                    best, best_mtime = d, m
+    return best or TMP_DIR
 
 
 def sampling_log_run_seconds():
@@ -1261,13 +1306,20 @@ def main():
             bstate, bage = analysis_beat_status(sid)
             _stag = session_tag(sid)
             _beat_sfx = f"_{_stag}" if _stag else ""  # 心跳文件名的会话后缀（与采样脚本写入口径一致）
+            # 心跳要写进「本场作业目录」的 tmp（worktree 会话 = worktree/tmp），给绝对路径，
+            # 避免 AI 写成主工作区相对路径、撞 main-wip-guard 的 main 写保护（2026-12-01 立）。
+            _beat_dir = session_tmp_dir(sid)
+            _beat_path = os.path.join(
+                _beat_dir,
+                f"analysis_beat_{datetime.now().strftime('%Y%m%d')}_<mode>{_beat_sfx}.csv",
+            )
             if bstate == "stale":
                 print(
                     f"⚠️ 密采样守卫阻断（空转防护）：检测到重启密采样，但分析心跳已停更 "
                     f"{int(bage)} 秒（> {ANALYSIS_BEAT_STALE_SECONDS}s）——采样链活着、分析链死了"
                     f"（2026-08-17 空转实录形态）。先补做本段分析：① 用一行式模板给判断"
                     f"（现价/关键位/VWAP/结论/下次段时间）；② 追加分析心跳 "
-                    f"echo \"$(date '+%H:%M:%S'),<标的>,<判断>\" >> tmp/analysis_beat_{datetime.now().strftime('%Y%m%d')}_<mode>{_beat_sfx}.csv；"
+                    f"mkdir -p {_beat_dir} && echo \"$(date '+%H:%M:%S'),<标的>,<判断>\" >> {_beat_path}；"
                     f"③ 再重启下一段。模板见 references/monitoring.md「每段最小输出模板 + 分析心跳」。",
                     file=sys.stderr,
                 )
@@ -1279,7 +1331,7 @@ def main():
                         f"⚠️ 密采样守卫阻断（空转防护）：当天采样已运行约 {int(run_sec)} 秒，"
                         f"但分析心跳为零（analysis_beat 文件不存在）——只采样、从未分析"
                         f"（2026-08-17 空转实录形态）。先给本段一行式判断并写分析心跳"
-                        f"（tmp/analysis_beat_YYYYMMDD_<mode>{_beat_sfx}.csv），再重启下一段。"
+                        f"（{_beat_path}），再重启下一段。"
                         f"模板见 references/monitoring.md「每段最小输出模板 + 分析心跳」。",
                         file=sys.stderr,
                     )
