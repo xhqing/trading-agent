@@ -1,3 +1,16 @@
+## [未发布]
+
+### 修复（分析心跳路径跟本场作业目录走，2026-12-01 立）
+
+- **为什么改**：2026-12-01 美股场启动盯盘时，分析心跳按 `monitoring.md` 写进了盯盘 worktree 的 `tmp/`，而守卫只看主工作区 `tmp/`——它读到的仍是 11-30 场次的旧心跳，报「停更 62159 秒」并阻断采样段启动；转而去写主工作区 `tmp/` 又被 `main-wip-guard` 拦（local main 不承载写操作）。两条规则互相把路堵死，整场无法起采样。用户裁定「停下来先修 hook」。
+- **改了什么**：
+  1. `hooks/monitor_guard.py`：`analysis_beat_status()` 改扫 `_log_dirs()`（主工作区 + 全部 worktree 的 `tmp/`，与采样 log 同口径），本会话心跳仍优先、无本会话时退回任意同日心跳；新增 `session_tmp_dir(sid)`——按「本会话已有今日心跳 → 今日采样 log 最新目录 → 主工作区 tmp」解析本场作业目录。
+  2. 空转硬门的阻断提示改给**绝对路径**（`mkdir -p <dir> && echo … >> <绝对路径>`），不再给相对 `tmp/…`，避免 AI 在 worktree 会话里写主工作区、撞 main 写保护。
+  3. `.pi/skills/trade/references/monitoring.md` 心跳节：明确「本场作业目录 = worktree」、示例改用完整会话 id（去掉连字符），并说明守卫读取范围已含 worktree。
+  4. `.pi/skills/trade/scripts/futu_ws_segment.py` / `ws_segment.py` 段尾提示文案对齐（原来写「会话短 id」、且未提 worktree）。
+- **验证**：`py_compile` 四个文件通过；函数级实测——`session_tmp_dir()` 解析到 `/Users/xhq/Developer/trading-agent-watch-20261201-us/tmp`、`analysis_beat_status()` 从 `('stale', 1182)` 变为 `('fresh', 0.07)`；模拟 pretool payload（段启动命令）`exit 0` 放行。
+- **回归风险**：低。只扩大读侧目录范围（多扫几个 `tmp/`），判定阈值、本会话优先逻辑与 `none` 放行口径均未改；写侧仍由 AI 按提示落盘，不新增写入路径。
+
 ## [0.15.0] - 2026-12-01
 
 ### 变更（共用盯盘 worktree 禁 `git add -A`，2026-12-01 用户立）
