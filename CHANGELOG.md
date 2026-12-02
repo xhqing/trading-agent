@@ -1,3 +1,14 @@
+## [Unreleased]
+
+### 修复（`--dry-run` 仍会改写复盘数据与报告，2026-12-02 立）
+
+- **为什么改**：`stop_summary.py --dry-run` 的语义是「只打印、不落盘」，但 `auto_review_block()` 的调用位置在 dry-run 判断**之前**，而它内部拉起的 `auto_review.py` 会写两个文件——`reviews/<date>-trades-<market>.csv`（复盘统计的累积样本库）与 `reviews/<date>-review-<market>.md`（复盘报告）。于是干跑实际落了盘。危害有三层：① 调试 / 核对时跑 dry-run 会把**≤半场数据**固化进累积样本库，而它是胜率 / 赔率 / EV 的统计基准；② 同日多次干跑会反复重写复盘报告，覆盖正式报告；③ 工作区变脏后按项目规则会触发自动 add / commit，测试数据可能被永久提交进 git 历史。
+- **改了什么**：
+  1. `stop_summary.py`：`auto_review_block()` 增加 `dry_run` 参数，为真时给下游 `auto_review.py` 追加 `--no-csv --json-only`——仍然读已有样本库算统计、仍然输出两闸状态 JSON，但一个字节都不写。调用处改为 `auto_review_block(a.market, date, dry_run=a.dry_run)`。
+  2. `auto_review.py`：`--json-only`（干跑）时 JSON 里的 `report` 字段改输出 `None`。原来无条件输出报告路径，导致 dry-run 打印「今日复盘报告已生成：reviews/…」，而文件根本没被写。
+- **验证**：`py_compile` / `ast.parse` 两个文件通过；实跑 `--dry-run` 后 `git status` 只剩代码改动（reviews 零改动），两闸状态照常输出（二级熔断未触发、一级连败 0 笔）；误导性文案「今日复盘报告已生成」出现次数由 1 降为 0。非干跑路径逻辑未变（`if dry_run` 分支隔离，正常收尾仍写样本库与报告）。
+- **回归风险**：低。改动只影响 `--dry-run` 分支与 `--json-only` 时的 `report` 字段；正常收尾（不带 `--dry-run`）的调用参数与输出完全不变。
+
 ## [0.15.2] - 2026-12-02
 
 ### 修复（停盯总结把主动平仓拆成两条孤儿腿，2026-12-02 立 T214US）
