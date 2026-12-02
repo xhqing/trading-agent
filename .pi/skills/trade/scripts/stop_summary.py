@@ -625,7 +625,7 @@ def ip_switch_stats(market, trade_date, stag):
     return out
 
 
-def auto_review_block(market, date):
+def auto_review_block(market, date, dry_run=False):
     """跑自动复盘并取「实盘两闸状态」（T202HKUS，2026-11-18 用户立）。
 
     用户原话：「加一个功能：每天停止盯盘后自动复盘，把复盘报告 MD 落盘，并汇报是否触发实盘的
@@ -634,11 +634,19 @@ def auto_review_block(market, date):
     这里只负责调 `auto_review.py`（它自己落盘 `reviews/<date>-review-<market>.md` + 补样本库）
     并把两闸状态翻译成**业务表述**（飞书只发业务内容，不得出现脚本 / 日志 / 会话等技术词）。
     异常不阻断停盯收尾：返回一行「请人工核对」的提示。
+
+    `dry_run=True` 时给下游加 `--no-csv --json-only`（2026-12-02 立）：`--dry-run` 的语义是
+    「只看不写」，但本函数在 dry-run 判断之前就被调用，而 auto_review.py 会写样本库 CSV 与
+    复盘报告 MD，导致干跑实际落了盘。危害在于：调试 / 核对时跑 dry-run 会把**≤半场数据**固化
+    进累积样本库（复盘统计的基准），且让工作区变脏、可能被当成正常产物提交。两个开关同时传
+    后：仍然读已有样本库算统计、仍然输出两闸 JSON，但一个字节都不写。
     """
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_review.py")
+    args = [sys.executable, script, "--market", market, "--date", date]
+    if dry_run:
+        args += ["--no-csv", "--json-only"]
     try:
-        r = subprocess.run([sys.executable, script, "--market", market, "--date", date],
-                           capture_output=True, text=True, timeout=420)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=420)
         out = r.stdout or ""
         raw = next((x for x in out.splitlines() if x.startswith("JSON=")), None)
         if not raw:
@@ -1078,7 +1086,9 @@ def main():
 
     # —— 自动复盘 + 两闸状态（T202HKUS，2026-11-18 用户立）——
     # 每次停盯收尾都跑（实盘 / 模拟盘一样）；报告自身落盘 reviews/<date>-review-<market>.md。
-    _gate_lines = auto_review_block(a.market, date)
+    # dry_run 时必须传下去：否则本函数会在 dry-run 判断之前先把样本库 / 复盘报告写掉
+    # （2026-12-02 修，见 auto_review_block 文档）。
+    _gate_lines = auto_review_block(a.market, date, dry_run=a.dry_run)
     if _gate_lines:
         F.extend([""] + _gate_lines)
         feishu_md = "\n".join(F)

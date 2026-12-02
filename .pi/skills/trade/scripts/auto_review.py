@@ -492,7 +492,9 @@ def _run(a):
     out = {
         "market": a.market,
         "date": date,
-        "report": str((ROOT / 'reviews' / f'{date}-review-{a.market}.md').relative_to(ROOT)),
+        # json_only（干跑）不写报告，report 置 None：否则下游拿到路径会报「今日复盘报告已生成」，
+        # 而文件根本没被写（2026-12-02 修，与 --no-csv 配套）
+        "report": None if a.json_only else str((ROOT / 'reviews' / f'{date}-review-{a.market}.md').relative_to(ROOT)),
         "csv_rows_added": added,
         "gates": g,
         "advice": advice(g),
