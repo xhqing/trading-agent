@@ -232,7 +232,21 @@ def status_str(o):
 
 
 def build_trades(orders):
-    """按 parent_id 配对：父单 = 开仓腿（parent_id is None 且有子单），子单 = 止损/止盈腿。"""
+    """配对成交腿，分两个阶段（T214US）。
+
+    阶段 1（血缘配对）：父单 = 开仓腿（parent_id 为空、有子单），子单 = 止损/止盈腿。
+        止盈 / 止损被动成交走这一层，最准确。
+
+    阶段 2（时序兜底，_pair_sequential_legs）：阶段 1 没配上的腿，按「同标的 + 时间顺序
+        + 方向相反」一对一配。**为什么必须有这一层**：主动平仓（close_position_tiger_us）
+        下的单 parent_id 为空、也没有自己的子单，血缘配对抓不到，于是「开仓腿」与
+        「平仓腿」各自变成一条孤儿腿被剔除，整笔交易从统计里消失。
+        实测三次：2026-11-23 NVDA 算成 +130.14（实际 -39.18，正负号都反）；
+        2026-11-30 SPCX（拆成「做多 135.98 / 做空 135.32」两条孤儿腿）；
+        2026-12-01 ANT（只算 AMD 一笔 +357.56，实际两笔净 +305.05）。
+        本项目禁止加减仓，每笔都是「开仓 → 全平」，因此同标的方向相反的腿按时间
+        顺序配对即可；数量取 min 防御部分成交。
+    """
     by_parent = {}
     roots = []
     for o in orders:
@@ -262,9 +276,73 @@ def build_trades(orders):
             "stop_leg": float(getattr(stop_leg, "aux_price", 0) or 0) if stop_leg else None,
             "target": float(getattr(tgt_leg, "limit_price", 0) or 0) if tgt_leg else None,
             "entry_filled": status_str(r) == "FILLED",
+            # 下面两个字段只给阶段 2 兜底配对用（不参与后续统计输出）：
+            #   order_id = 这条腿自己的订单 id —— 配成平仓腿后要写进被配对方的
+            #              exit_order_id，auto 权益账本靠它做幂等键
+            #   self_pnl = 这条腿自己的已实现盈亏 —— 主动平仓单的收益在自己身上，
+            #              不在「子腿」上（子腿场景走阶段 1 的 exit_leg.realized_pnl）
+            "order_id": str(getattr(r, "id", "")) or None,
+            "self_pnl": float(getattr(r, "realized_pnl", 0) or 0),
         })
+    _pair_sequential_legs(trades)
+    # absorbed 的腿已经作为某笔的平仓腿被吸收，从结果里摘掉，避免同一笔被算两次
+    trades = [t for t in trades if not t.get("absorbed")]
     trades.sort(key=lambda x: x["entry_time"] or 0)
     return trades
+
+
+def _pair_sequential_legs(trades):
+    """阶段 2：把阶段 1 没配上的腿，按「同标的 + 时间顺序 + 方向相反」配成完整交易。
+
+    原地修改 trades：给开仓腿补 exit / exit_time / exit_order_id / pnl，
+    把被当成平仓用的反向腿标 absorbed=True（由 build_trades 摘掉）。
+
+    规则依据：本项目禁止加仓 / 减仓，所以同标的的成交腿序列必然是
+    「开 → 全平 → 开 → 全平」，方向相反的两条腿就是一对；数量取 min 防御部分成交。
+    同向腿（理论上不该出现）按新开仓处理，保持保守、不误配。
+    """
+    pending = [t for t in trades if t.get("exit") is None]
+    if not pending:
+        return
+    by_sym = {}
+    for t in pending:
+        by_sym.setdefault(t.get("symbol") or "?", []).append(t)
+
+    for _sym, legs in by_sym.items():
+        legs.sort(key=lambda x: x.get("entry_time") or 0)
+        carry = []  # [(trade, 剩余量)] 等待反向腿来平的开仓腿
+        for leg in legs:
+            if leg.get("absorbed"):
+                continue                       # 已被当作某笔的平仓腿
+            if not leg.get("entry_filled"):
+                continue                       # 未成交的腿不参与配对
+            if not leg.get("qty") or not leg.get("entry"):
+                continue                       # 数量或价格缺失，无法配对
+            if not carry:
+                carry.append((leg, leg["qty"]))
+                continue
+            top, top_qty = carry[-1]
+            if top["direction"] == leg["direction"]:
+                # 同向：禁止加减仓的前提下不该出现；按新开仓处理，绝不误配
+                carry.append((leg, leg["qty"]))
+                continue
+            # 方向相反 → 配对
+            use = min(leg["qty"], top_qty)
+            top["exit"] = leg["entry"]
+            top["exit_time"] = leg.get("entry_time")
+            top["exit_order_id"] = leg.get("order_id")
+            top["pnl"] = leg.get("self_pnl") or 0.0
+            leg["absorbed"] = True
+            if top_qty > use:
+                carry[-1] = (top, top_qty - use)   # 开仓腿剩余量未被平完
+            else:
+                carry.pop()
+                if leg["qty"] > use:
+                    # 平仓腿有剩余量（部分平仓）→ 剩余部分当作新的反向开仓继续参与配对
+                    rest = dict(leg)
+                    rest["qty"] = leg["qty"] - use
+                    rest["absorbed"] = False
+                    carry.append((rest, rest["qty"]))
 
 
 def original_stops(actions_path):
