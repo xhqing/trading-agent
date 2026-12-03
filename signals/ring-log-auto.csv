@@ -241,3 +241,6 @@ timestamp,type,symbol,note
 2026-12-02 23:59:58,open,US.CBRS,"auto成交148股@117.97"
 2026-12-03 00:52:01,open,US.CBRS,"auto成交173股@119.18"
 2026-12-03 01:34:48,open,US.MRVL,"auto成交106股@153.7371"
+2026-12-03 23:07:43,open,US.CRCL,"auto成交344股@45.6"
+2026-12-03 23:23:43,open,US.SOXL,"auto成交323股@45.12"
+2026-12-04 00:53:56,open,US.TSLA,"auto成交32股@428.97"
