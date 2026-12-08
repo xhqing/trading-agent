@@ -223,6 +223,7 @@ python3 .pi/skills/trade/scripts/worktree_start.py --market us   # 或 hk
 
 > 🔧 **停盯收尾一律跑脚本，不手写（2026-10-20 立，工具强制）**：停盯的**第一个动作**是
 > `python3 .pi/skills/trade/scripts/stop_summary.py --market us|hk`（可选 `--date`、`--fx`）。
+> ⛔ **收盘守卫（2026-12-08 用户立，工具强制）**：本脚本开头先调 `stop_gate.check()` 判「是否已收盘」——港股按北京时间盘中时段（09:30-12:00 / 13:00-16:00）、美股按美东盘中时段（09:30-16:00，盘前 04:00-09:30 不参与判定）；**未收盘直接 `return 2` 并打印原因**（不刷新 IP 池、不查券商、不写总结、不发飞书）。用户当轮明确喊停才加 `--force`。同源闸也约束 `keepawake_off.sh` / `monitor_unregister.sh` / `mark_stop_done.py` / `live_unlock.py revoke`。
 > 它一次做完四件事：① 直接查券商 API 该 ET 交易日的**全部订单**并配对成笔（净盈亏取券商
 > `realized_pnl`、修正 max_loss 用 fee_schedule 实算、**原始止损从 actions 开仓记录取**——
 > 止损腿的 aux_price 会被移损改掉，用它算会把赔率算虚高）；② 自动生成**北京日期对照表**

@@ -699,6 +699,8 @@ def main():
     ap.add_argument("--no-feishu", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--account", default="paper", choices=["paper", "live"])
+    ap.add_argument("--force", action="store_true",
+                    help="用户当轮明确喊停时强制停盯（跳过「必须已收盘」守卫）")
     ap.add_argument("--scope", default=None, choices=["session", "account"],
                     help="统计范围：session=只统计本会话（默认，多会话并行必须用）；account=全账户")
     ap.add_argument("--detect-market", action="store_true",
@@ -708,6 +710,21 @@ def main():
     if a.detect_market:
         print(detect_market_for_session())
         return 0
+
+    # ⛔ 停盯边界守卫（2026-12-08 用户立）：只在「已收盘」时放行——
+    # 港股按北京时间盘中时段（09:30-12:00 / 13:00-16:00）、美股按美东盘中时段
+    # （09:30-16:00，盘前 04:00-09:30 不参与判定）判「是否已收盘」，口径见 stop_gate.py。
+    # 2026-12-07 事故：AI 在 ET 14:09 / 15:51 误判收盘提前跑本脚本并推飞书——加这道闸。
+    # 用户当轮明确喊停时用 --force 放行。
+    try:
+        from stop_gate import check as _stop_gate_check
+        _allowed, _reason, _mins, _gmkt = _stop_gate_check(force=a.force, market=a.market)
+        if not _allowed:
+            print(f"⛔ 已拒绝生成停盯总结：{_reason}")
+            print("   （确属用户当轮明确喊停，请加 --force）")
+            return 2
+    except ImportError:
+        print("⚠️ stop_gate.py 不可用，跳过收盘守卫（请检查脚本目录）")
 
     # ── 刷新窗口 ②：收盘后写总结前刷新本地 IP 池（2026-10-30 用户立）────────────
     # 两个允许拉取 JMS 订阅的窗口之一（另一个是 preflight 盯盘启动）。这里显式传
