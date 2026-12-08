@@ -73,7 +73,21 @@ def main(argv=None):
     ap.add_argument("--feishu-id", default=None, help="飞书业务版已发送的 message_id")
     ap.add_argument("--session", default=None, help="显式指定会话 id（默认自动读环境变量）")
     ap.add_argument("--no-feishu-confirmed", action="store_true", help="明确记录「飞书未发送」")
+    ap.add_argument("--force", action="store_true",
+                    help="用户当轮明确喊停时强制补写（跳过「必须已收盘」守卫）")
     a = ap.parse_args(argv)
+
+    # ⛔ 停盯边界守卫（2026-12-08 用户立）：只在「已收盘」时放行——港股按北京时间、
+    # 美股按美东时间的盘中时段收盘判定，口径见 stop_gate.py。用户喊停须显式 --force。
+    try:
+        from stop_gate import check as _stop_gate_check
+        _allowed, _reason, _mins, _gmkt = _stop_gate_check(force=a.force, market=a.market)
+        if not _allowed:
+            print(f"⛔ 已拒绝补写停盯收尾标记：{_reason}", file=sys.stderr)
+            print("   （确属用户当轮明确喊停，请加 --force）", file=sys.stderr)
+            return 2
+    except ImportError:
+        print("⚠️ stop_gate.py 不可用，跳过收盘守卫（请检查脚本目录）", file=sys.stderr)
 
     stag = resolve_stag(a.session)
     if not stag:
