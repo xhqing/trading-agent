@@ -35,6 +35,14 @@
   ③ **真断了**：段进程不在（`sampling_process_alive`）+ 本市场最后一份日志已超过
      `GAP_ALERT_SECONDS`（300 秒；正常段间空窗只有几秒）。
 
+**会话级判活（2026-12-11 立，多会话并行版）**：上面的 ②③ 只看「这个市场的采样链还在不在」；
+多会话并行盯同一市场时，一个会话被系统杀掉、另一个还在采样，采样链是活的，断链检测
+完全看不见。所以另外看每个会话自己写的 `state/session_beats/<stag>.json` 心跳：
+进程不在了（`kill(pid, 0)` 失败）+ 最后一次心跳在 15 分钟内 → 判定该会话刚死，按会话
+单独拉起接班会话（tmux / 日志名带会话短标识，多个会话互不覆盖）；进程在但心跳停更只记
+日志、不复活（可能只是长任务 / 事件循环阻塞）。只看本市场本场在盯的会话（有
+`monitor_market_<stag>.json` 映射），不会误拉项目里其它非交易会话。
+
 节流：同一市场 10 分钟内最多投一次唤醒请求；投递后给会话 `WAKE_RECLAIM_SECONDS`（300 秒）
 认领时间，期间不接管（避免「会话正在重启段」和「看护起段」撞车）；两次接管之间至少隔
 `MIN_RESTART_INTERVAL_SECONDS`（120 秒），防止某段启动即失败时每分钟重试。
@@ -79,6 +87,14 @@ MAX_TARGETS = 4                    # 自己接管时最多盯几只（按最后�
 SEGMENT_SECONDS = 40               # 与 trade skill 的 40 秒密采样一致（脚本内部也夹到 40）
 SEGMENT_INTERVAL = 10
 WAKE_DIRNAME = "wake_requests"     # 会话自己 tmp 下的信箱目录（扩展每 15 秒看一次）
+
+# —— 会话级看护（2026-12-11 立：多会话并行盯盘，按心跳逐个判活） ——
+SESSION_BEAT_DIR = os.path.join(STATE_DIR, "session_beats")
+SESSION_BEAT_STALE_SECONDS = 180      # 心跳停更超过这个时长 = 会话卡住（进程还在，不复活）
+SESSION_DEAD_RECENT_SECONDS = 900     # 最后一次心跳在 15 分钟内、进程已不在 = 刚死，值得救
+SESSION_REVIVE_MIN_INTERVAL_SECONDS = 600
+MAX_SESSION_REVIVES_PER_DAY = 3
+SESSION_WATCH_LOG = os.path.join(PROJECT_ROOT, "tmp", "session_watchdog.log")
 
 # —— 会话复活（2026-11-22 立，用户要求：auto 模式下会话死了要把它救活） ——
 # 只在 auto 模式启用（signal 模式已不再维护）。判定「叫不醒」= 唤醒请求投出去
@@ -379,7 +395,7 @@ def revive_tmux_name(market):
     return f"pi-revive-{market.lower()}"
 
 
-def revival_prompt(market, gap_sec, now, mode="auto"):
+def revival_prompt(market, gap_sec, now, mode="auto", reason=None):
     """给被拉起的会话的接班指令（写成文件用 `@file` 传，避免长中文的引号转义问题）。"""
     label = "美股" if market == "US" else "港股"
     gap_min = max(1, int((gap_sec or 0) // 60))
@@ -398,6 +414,15 @@ def revival_prompt(market, gap_sec, now, mode="auto"):
     except Exception:
         pass
     takeover_log = takeover_log_path(market)
+    reason_line = reason or (
+        f"唤醒请求已投递到原会话信箱并等待 {WAKE_RECLAIM_SECONDS // 60} 分钟，"
+        "未被消费 → 判定原会话已死 / 不再产生回合"
+    )
+    multi_note = "" if reason is None else (
+        "\n## 多会话并行注意\n\n"
+        "- 本会话是**并行盯盘会话之一**，同市场其它会话可能仍在运行。不要接管其它会话的标的："
+        "按本会话自己的标的池 / actions 记录恢复；开仓前照常走标的池认领与单持仓互斥。\n"
+    )
     return f"""【外部看护自动接班 · T202HKUS】
 
 原 auto 盯盘会话已失效，由看护拉起本会话接管这一场盯盘。请按下面顺序执行，不要凭记忆假设原会话做过什么。
@@ -406,9 +431,9 @@ def revival_prompt(market, gap_sec, now, mode="auto"):
 
 - 市场：{label}（{market}）
 - 链路断开：最后一份采样在美东 {last_et or "未记录"}（距检测时刻约 {gap_min} 分钟），采样段进程不在
-- 唤醒请求已投递到原会话信箱并等待 {WAKE_RECLAIM_SECONDS // 60} 分钟，未被消费 → 判定原会话已死 / 不再产生回合
+- {reason_line}
 - 检测时刻：美东 {et_txt} = 北京 {bj_txt}
-
+{multi_note}
 ## 你必须先做的事（顺序固定）
 
 1. 重建上下文（不靠记忆，靠文件）：
@@ -504,6 +529,192 @@ def revive_session(market, gap_sec, now, dry_run=False):
     if res.returncode != 0:
         return False, ((res.stdout or "") + (res.stderr or "")).strip()[:200]
     return True, f"已拉起 pi 会话（tmux: {tmux_name}，指令: {prompt_path}，日志: {log_path}）"
+
+
+# —— 会话级看护（2026-12-11 立，多会话并行版） ——
+
+def _pid_alive(pid):
+    """pid 是否还活着（只做存在性检查，不发信号）。
+
+    注意 PermissionError：进程存在但属于其它用户时 kill(pid, 0) 会抛 EPERM，
+    那是「活着」不是「死了」——必须单独判，否则会把 root 进程当成死亡会话。
+    """
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _read_session_beats():
+    """读共享 state/ 下的全部会话心跳：[(path, stag, pid, lastBeat)]。"""
+    out = []
+    try:
+        names = os.listdir(SESSION_BEAT_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(SESSION_BEAT_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            stag = str(rec.get("stag") or name[:-5])
+            pid = int(rec.get("pid") or 0)
+            last = float(rec.get("lastBeat") or 0)
+        except (OSError, ValueError):
+            continue
+        out.append((path, stag, pid, last))
+    return out
+
+
+def log_session_watch(msg, now):
+    try:
+        os.makedirs(os.path.dirname(SESSION_WATCH_LOG), exist_ok=True)
+        with open(SESSION_WATCH_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"{now.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def allow_session_revive(stag, now, state):
+    """单个会话的复活节流：同一会话 10 分钟一次、每天最多 3 次。"""
+    day = now.strftime("%Y-%m-%d")
+    cell = (state.get("session_revives") or {}).get(stag) or {}
+    last = float(cell.get("last_ts") or 0)
+    if last and now.timestamp() - last < SESSION_REVIVE_MIN_INTERVAL_SECONDS:
+        return False, f"距上次拉起不足 {SESSION_REVIVE_MIN_INTERVAL_SECONDS // 60} 分钟"
+    if cell.get("date") == day and int(cell.get("count") or 0) >= MAX_SESSION_REVIVES_PER_DAY:
+        return False, f"本日已拉起 {cell.get('count')} 次（上限 {MAX_SESSION_REVIVES_PER_DAY}）"
+    return True, "可拉起"
+
+
+def record_session_revive(stag, now, state, ok, detail=""):
+    day = now.strftime("%Y-%m-%d")
+    cell = (state.get("session_revives") or {}).get(stag) or {}
+    if cell.get("date") != day:
+        cell = {"date": day, "count": 0, "failed": 0}
+    cell["count"] = int(cell.get("count") or 0) + 1
+    if not ok:
+        cell["failed"] = int(cell.get("failed") or 0) + 1
+    cell["last_ts"] = now.timestamp()
+    cell["last_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    cell["last_ok"] = bool(ok)
+    cell["last_detail"] = detail[:200]
+    state.setdefault("session_revives", {})[stag] = cell
+    save_state(state)
+
+
+def session_revival_command(market, stag, now, prompt_path):
+    """构建「按会话复活」的命令：tmux / 日志名带会话短标识，多个会话互不撞车。"""
+    tag = stag[:8]
+    tmux_name = f"pi-revive-{market.lower()}-{tag}"
+    log_path = os.path.join(revive_dir(), f"revive_{market}_{tag}.log")
+    args = [PI_BIN, "-n", f"Victor-revive-{market.lower()}-{tag}", "-a", f"@{prompt_path}",
+            "按上面的接班指令执行：先核对持仓与止损腿，再立刻起采样段继续 auto 盯盘。"]
+    model = os.environ.get("SAMPLING_WATCHDOG_MODEL")
+    if model:
+        args += ["--model", model]
+    quoted = " ".join(_shell_quote(a) for a in args)
+    return f"{quoted} >> {_shell_quote(log_path)} 2>&1", tmux_name, log_path
+
+
+def revive_dead_session(stag, market, now, gap_sec, pid=0, dry_run=False):
+    """复活单个死掉的盯盘会话（按会话而不是按市场）。返回 (是否成功, 说明)。"""
+    if not os.path.isfile(PI_BIN):
+        return False, f"找不到 pi 可执行文件（{PI_BIN}）"
+    tag = stag[:8]
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    prompt_path = os.path.join(revive_dir(), f"revive_{market}_{tag}_{stamp}.md")
+    cmd, tmux_name, log_path = session_revival_command(market, stag, now, prompt_path)
+    if dry_run:
+        return True, f"dry-run 未执行：{cmd}"
+    reason = (f"原会话（{tag}）的心跳停止，进程 {pid} 已不存活 → 判定该盯盘会话已死；"
+              "其它会话可能仍在并行盯盘。")
+    try:
+        os.makedirs(revive_dir(), exist_ok=True)
+        with open(prompt_path, "w", encoding="utf-8") as fh:
+            fh.write(revival_prompt(market, gap_sec, now, reason=reason))
+    except OSError as exc:
+        return False, f"写接班指令失败：{exc}"
+    try:
+        subprocess.run(["tmux", "kill-session", "-t", tmux_name],
+                       capture_output=True, text=True, timeout=10)
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["tmux", "new-session", "-d", "-s", tmux_name, "-c", PROJECT_ROOT, cmd],
+            capture_output=True, text=True, timeout=20,
+        )
+    except Exception as exc:
+        return False, f"tmux 启动失败：{exc}"
+    if res.returncode != 0:
+        return False, ((res.stdout or "") + (res.stderr or "")).strip()[:200]
+    return True, f"已拉起 pi 会话（tmux: {tmux_name}，指令: {prompt_path}，日志: {log_path}）"
+
+
+def check_agent_sessions(market, now, state, dry_run=False):
+    """会话级看护（2026-12-11 立）：同一市场并行多个会话时，逐个查心跳，谁死了救谁。
+
+    只看「本市场本场在盯」的会话（monitor_market_<stag>.json 里有本会话 + 本市场），
+    避免误拉项目里其它非交易会话；进程在但心跳停更只记日志、不复活（可能只是长任务）。
+    """
+    # 已正常停盯（停盯标记晚于最后一份采样日志）→ 不再拉会话，避免收盘后又被拉起来
+    if stop_done_after_last_log(market, now):
+        return 0
+    sessions = market_sessions(market, now)
+    if not sessions:
+        return 0
+    wanted = {stag for _u, _sid, stag, _d in sessions}
+    revived = 0
+    for path, stag, pid, last in _read_session_beats():
+        age = now.timestamp() - last
+        alive = _pid_alive(pid)
+        if stag not in wanted:
+            # 不是本市场的盯盘会话：只清理很久以前死掉的心跳文件，避免无限堆积
+            if not alive and age > 6 * 3600:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            continue
+        if alive:
+            if age > SESSION_BEAT_STALE_SECONDS:
+                log_session_watch(
+                    f"心跳停滞 session={stag} pid={pid} age={int(age)}s（进程在，不复活）", now)
+            continue
+        if age > SESSION_DEAD_RECENT_SECONDS:
+            log_session_watch(
+                f"历史死亡 session={stag} pid={pid} age={int(age)}s（超过 15 分钟，不补拉）", now)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        ok_allow, why = (True, "dry-run") if dry_run else allow_session_revive(stag, now, state)
+        if not ok_allow:
+            log_session_watch(
+                f"会话死亡 session={stag} pid={pid} age={int(age)}s｜复活节流：{why}", now)
+            continue
+        ok, detail = revive_dead_session(
+            stag, market, now, max(GAP_ALERT_SECONDS, int(age)), pid=pid, dry_run=dry_run)
+        if not dry_run:
+            record_session_revive(stag, now, state, ok, detail)
+        log_session_watch(
+            f"会话死亡 session={stag} pid={pid} market={market} age={int(age)}s｜"
+            f"复活 {'✅' if ok else '❌'} {detail[:180]}", now)
+        if ok:
+            revived += 1
+            if not dry_run:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    return revived
 
 
 # —— 节流 ——
@@ -621,6 +832,15 @@ def main():
         print(f"  投递记录：{json.dumps(state.get('wakes') or {}, ensure_ascii=False)}")
         print(f"  接管记录：{json.dumps(state.get('takeovers') or {}, ensure_ascii=False)}")
         print(f"  复活记录：{json.dumps(state.get('revives') or {}, ensure_ascii=False)}")
+        print(f"  会话级复活记录：{json.dumps(state.get('session_revives') or {}, ensure_ascii=False)}")
+        print("  会话心跳：")
+        beats = _read_session_beats()
+        if not beats:
+            print("    （无）")
+        for _p, stag, pid, last in beats:
+            age_s = int(now.timestamp() - last)
+            alive_txt = "alive" if _pid_alive(pid) else "DEAD"
+            print(f"    {stag[:8]} pid={pid} {alive_txt} 心跳 {age_s}s 前")
         pend = pending_wake_requests(market, now) if market else []
         print(f"  未认领的唤醒请求：{[p for p, _a in pend]}")
         return 0
@@ -628,6 +848,14 @@ def main():
     if market is None and not args.force:
         return 0
     market = market or "US"
+
+    state = load_state()
+
+    # 会话级看护先跑（2026-12-11 立）：多会话并行盯盘时，采样链可能还在（别的会话在跑），
+    # 但其中一个会话已经被杀——只看采样 gap 发现不了，必须按心跳逐个判活。
+    # 这里只处理「刚死」的会话；本市场没有会话心跳时直接继续走下面的市场级逻辑。
+    if check_agent_sessions(market, now, state, dry_run=args.dry_run):
+        return 0
 
     exists, age = market_log_stats(market, now)
     if not exists:
@@ -640,8 +868,7 @@ def main():
     if stop_done_after_last_log(market, now):
         return 0
 
-    state = load_state()
-    sessions = market_sessions(market, now)[:2]
+    sessions = market_sessions(market, now)
     logs = collect_logs(market, now)
     newest_mode = logs[0][2] if logs else ""
 

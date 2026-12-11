@@ -20,6 +20,10 @@
  *    发现「盘中断链且会话没有回合」时，往本会话自己的 `tmp/wake_requests/<stag>.json`
  *    写一条请求；本扩展每 15 秒看一眼，有请求就删掉并注入消息唤醒一轮。
  *    为什么用文件而不是外部工具：项目的核心功能不依赖项目外的东西（用户 2026-11-22 立）。
+ * 6. **会话心跳**（2026-12-11 立）：每 15 秒往共享的 `state/session_beats/<stag>.json`
+ *    写一份本会话的 pid / 心跳时间。多会话并行盯盘时，看护靠它逐个判活——一个会话
+ *    被杀、另一个还在采样时，只看采样链根本发现不了；心跳才能把死掉的会话单独捞出来。
+ *    正常退出 / 停盯注销时删除心跳，避免看护把主动关掉的会话当成死亡会话再拉起来。
  *
  * 规则本身一行都不在本文件里——改规则只改 `hooks/*.py`，立即生效。pi 没有内建 hooks
  * 机制，扩展是 pi 的官方扩展点，桥接脚本是最小重复的方案（规则单一源）。
@@ -211,6 +215,58 @@ export default function tradeGuards(pi: ExtensionAPI) {
 	// 「投错会话」的问题；tmp/ 被清掉也只是丢一条请求，不影响任何状态。
 	const WAKE_DIR = path.join(PROJECT_ROOT, "tmp", "wake_requests");
 	let sessionId = (process.env.PI_SESSION_ID ?? "").trim();
+
+	// —— ⑥ 会话心跳（2026-12-11 立，多会话并行看护的活体信号）——
+	// 看护只按心跳的 pid 判活：同一市场可以并行多个会话，谁死了救谁，不再假设「一个
+	// 市场只跑一个会话」。心跳写到共享 state/（worktree 的 state 软链回主仓库），看护
+	// 在任一目录都能看到；正常停盯 / 退出时删掉，避免把主动关掉的会话又拉起来。
+	const BEAT_DIR = path.join(PROJECT_ROOT, "state", "session_beats");
+	const BEAT_MS = 15000;
+	const beatStag = () => sessionId.replace(/-/g, "");
+	const sessionStartedAt = Date.now();
+	const writeSessionBeat = () => {
+		const stag = beatStag();
+		if (!stag) return;
+		try {
+			fs.mkdirSync(BEAT_DIR, { recursive: true });
+			const file = path.join(BEAT_DIR, `${stag}.json`);
+			const tmp = `${file}.tmp`;
+			const now = Date.now();
+			fs.writeFileSync(
+				tmp,
+				JSON.stringify({
+					session: sessionId,
+					stag,
+					pid: process.pid,
+					cwd: PROJECT_ROOT,
+					startedAt: sessionStartedAt,
+					lastBeat: Math.floor(now / 1000),
+					lastBeatIso: new Date(now).toISOString(),
+				}),
+			);
+			fs.renameSync(tmp, file);
+		} catch {
+			// 心跳失败不影响会话（看护会按「没有心跳」保守处理）
+		}
+	};
+	const beatTimer = setInterval(writeSessionBeat, BEAT_MS);
+	(beatTimer as unknown as { unref?: () => void }).unref?.();
+	writeSessionBeat();
+	pi.on("session_shutdown", async () => {
+		try {
+			fs.unlinkSync(path.join(BEAT_DIR, `${beatStag()}.json`));
+		} catch {
+			// 文件可能已不存在
+		}
+	});
+	// 会话切换 / 启动时刷新会话 id，保证心跳与唤醒信箱始终指向当前会话
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			sessionId = ctx.sessionManager.getSessionId();
+		} catch {
+			// 忽略
+		}
+	});
 
 	/** 读取并消费本会话的唤醒请求；返回要给 AI 的提醒文本（无请求返回 null）。 */
 	const consumeWakeRequest = (): string | null => {

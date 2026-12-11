@@ -1,3 +1,17 @@
+## [0.16.0] - 2026-12-11
+
+### 新增（多会话并行看护：会话心跳 + 按会话复活，2026-12-11 立）
+
+- **为什么改**：2026-12-11 凌晨美股场次，一个盯盘会话在模型输出退化后被 SIGKILL（心跳/进程在 03:00:01 停止），而同市场另一个并行会话仍在采样——`sampling_watchdog.py` 只判「本市场采样链还在不在」，采样链是活的，所以完全看不到这个会话已经死了。用户明确：多会话并行盯盘是需求，看护必须是「多会话看护」而不是「单会话看护」。
+- **改了什么**：
+  1. `.pi/extensions/trade-guards.ts` 新增会话心跳：每 15 秒往共享的 `state/session_beats/<stag>.json` 写 `pid / session / cwd / lastBeat`（worktree 的 `state/` 软链回主仓库，看护统一可见）；`session_shutdown` 时删除本会话心跳。
+  2. `hooks/sampling_watchdog.py` 新增会话级判活（在每个市场级判定之前运行）：按心跳逐个检查本市场本场在盯的会话——**进程已不在 + 最后心跳在 15 分钟内** = 刚死，按会话单独拉起接班（`pi -n Victor-revive-<市场>-<stag前8位>`，tmux / 日志名带会话短标识，多会话互不覆盖；每会话 10 分钟一次、每日 3 次）；进程在但心跳超过 180 秒没更新只写 `tmp/session_watchdog.log`、不复活。只看有 `monitor_market_<stag>.json` 映射的会话，不会误拉非交易会话。
+  3. `.pi/skills/trade/scripts/monitor_unregister.sh`：正常停盯注销时删除本会话心跳，避免看护把用户主动停掉的会话当成死亡会话再拉起来。
+  4. `AGENTS.md` / `.pi/skills/trade/references/monitoring.md` 同步多会话看护口径。
+- **验证**：`py_compile` / `bash -n` / `node ts-syntax-check` 全通过；用假时钟 + 伪造心跳做 dry-run——死 pid（999999）被识别为「会话死亡」并按会话生成独立的 `Victor-revive-us-<stag前8位>` 拉起命令；活 pid（1，`kill(pid,0)` 返回 EPERM）识别为存活、心跳停更只记「心跳停滞」不复活（顺带修了 `_pid_alive` 把 EPERM 误判成死亡的边界）；`--status` 正常打印心跳列表。
+- **回归风险**：低。新增的都是旁路检查：心跳写盘失败静默、看护异常静默、会话级检查只处理「本市场 + 有 monitor_market 映射 + 刚死」的会话；正常单会话盯盘行为不变。唯一行为变化是：多会话并行时，一个会话被杀会被自动按会话拉起（这正是本次要的行为）。
+- **配套（不在本仓库）**：本地 pi 全局护栏 `~/.pi/agent/extensions/dsml-guard.ts` 在流式输出出现成片 `</invoke>` / `</parameter>` 闭合标签时提前中止本轮，并在工具入口直接 block 巨型参数；tokenplus 模型的 `maxTokens` 从 384000 收紧到 65536、单请求超时 10 分钟（本机配置）。
+
 ## [0.15.4] - 2026-12-08
 
 ### 修复（停盯脚本提前跑收尾：加「必须已收盘」守卫，2026-12-08 立）
