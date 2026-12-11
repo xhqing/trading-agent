@@ -43,6 +43,11 @@ if [ -z "${SESSION_ID}" ]; then
     echo "⚠️ 未拿到会话 ID（PI_SESSION_ID；非 agent 会话内？），跳过注销" >&2
     exit 1
 fi
+
+# 删除本会话心跳（2026-12-11 立：多会话看护按心跳判活；正常停盯必须注销心跳，
+# 否则看护会把用户主动停掉的会话当成死亡会话再拉起来）
+BEAT_DIR="$SCRIPT_DIR/../../../../state/session_beats"
+rm -f "$BEAT_DIR/${SESSION_ID//-/}.json"
 # scripts/ 向上 4 级 = 项目根（scripts -> trade -> skills -> .pi -> 项目根）
 REG_FILE="$SCRIPT_DIR/../../../../state/monitor_sessions.txt"
 if [ -f "$REG_FILE" ]; then
