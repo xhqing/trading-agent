@@ -106,6 +106,21 @@
       "evidence": "CHANGELOG 0.12.1–0.12.4；hooks/monitor_guard.py / hooks/sampling_watchdog.py；TODO-archive.md T202HKUS",
       "source": "changelog",
       "verified": true
+    },
+    {
+      "date": "2026-12-11",
+      "title": "多会话并行看护（会话心跳 + 按会话复活，v0.16.0）",
+      "scope": [
+        "HK",
+        "US"
+      ],
+      "affects": [
+        "monitoring"
+      ],
+      "why": "多会话并行盯盘时，一个会话被杀、另一个仍在采样，原看护只看本市场采样链，发现不了单个会话死亡；新增每会话心跳与按会话复活，改变「会话死亡后多久恢复盯盘」→ 影响漏单/样本选择。",
+      "evidence": "2026-12-11 凌晨美股会话 01a26065-df4e 被 SIGKILL（03:00:01），同市场另一会话仍在采样；该会话当夜两笔 SQQQ 均已在 00:18 前平仓，账户无孤儿仓。修复 PR #220 / v0.16.0。",
+      "source": "manual",
+      "verified": true
     }
   ]
 }
