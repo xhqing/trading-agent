@@ -277,3 +277,7 @@ timestamp,type,symbol,note
 2026-12-10 23:12:11,open,US.SQQQ,"auto成交280股@45.71"
 2026-12-11 00:03:59,open,US.SQQQ,"auto成交446股@47.385"
 2026-12-11 00:21:07,open,US.SPCX,"auto成交119股@139.66"
+2026-12-11 23:11:26,open,US.META,"auto成交18股@669.5"
+2026-12-11 23:58:28,open,US.META,"auto成交18股@678.42"
+2026-12-12 00:30:28,open,US.META,"auto成交18股@684.305"
+2026-12-12 01:49:33,open,US.NVDA,"auto成交100股@127.07"
